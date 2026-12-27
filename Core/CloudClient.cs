@@ -17,6 +17,10 @@ public interface ICloudApi
     Task<byte[]> Download(string versionId);
     /// <summary>Publishes a new version. Fails with 409/412 when <paramref name="expectedHead"/> is no longer the head.</summary>
     Task<string> Upload(string sessionId, byte[] package, string deviceId, string expectedHead, string transcriptHash);
+    /// <summary>Which of these blobs (images moved out of large packages) the cloud does not have yet.</summary>
+    Task<IReadOnlyList<string>> MissingBlobs(string sessionId, IReadOnlyList<string> ids);
+    Task UploadBlob(string sessionId, string id, byte[] content);
+    Task<byte[]> DownloadBlob(string sessionId, string id);
 }
 
 public sealed class CloudException(string message, HttpStatusCode status) : Exception(message)
@@ -191,7 +195,7 @@ public sealed class CloudClient(AppConfig config) : ICloudApi
             if (headers is not null) foreach (var (key, value) in headers) req.Headers.TryAddWithoutValidation(key, value);
             if (body is byte[] bytes) { req.Content = new ByteArrayContent(bytes); req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/zip"); }
             else if (body is not null) req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-            var transfer = body is byte[] || path.EndsWith("/download", StringComparison.Ordinal);
+            var transfer = body is byte[] || path.EndsWith("/download", StringComparison.Ordinal) || path.Contains("/blobs/", StringComparison.Ordinal);
             var (response, payload) = await Send(req, transfer ? TransferLimit : RequestLimit);
             using (response)
             {
@@ -231,6 +235,32 @@ public sealed class CloudClient(AppConfig config) : ICloudApi
         });
         return response["id"]?.ToString() ?? throw new InvalidDataException(L.NoVersionId);
     }
+
+    public async Task<IReadOnlyList<string>> MissingBlobs(string sessionId, IReadOnlyList<string> ids)
+    {
+        var missing = new List<string>();
+        foreach (var batch in ids.Chunk(100))
+        {
+            var response = await BlobCall(() => Json(HttpMethod.Post, "/v1/sessions/" + sessionId + "/blobs/missing", new { ids = batch }));
+            missing.AddRange((response["missing"] as JsonArray ?? []).Select(x => x?.ToString() ?? "").Where(x => x.Length > 0));
+        }
+        return missing;
+    }
+    public Task UploadBlob(string sessionId, string id, byte[] content)
+        => BlobCall(() => Api(HttpMethod.Put, "/v1/sessions/" + sessionId + "/blobs/" + id, content));
+    public Task<byte[]> DownloadBlob(string sessionId, string id)
+        => BlobCall(() => Api(HttpMethod.Get, "/v1/sessions/" + sessionId + "/blobs/" + id));
+
+    /// <summary>A server set up before 2.2 has no blob endpoints: say so instead of a bare "Not found".</summary>
+    private static async Task<T> BlobCall<T>(Func<Task<T>> call)
+    {
+        try { return await call(); }
+        catch (CloudException ex) when (ex.Status == HttpStatusCode.NotFound && ex.Message.StartsWith("Not found", StringComparison.Ordinal))
+        {
+            throw new CloudException(L.ServerNoBlobs, ex.Status);
+        }
+    }
+
     public async Task<string> RegisterDevice(string name) => (await Json(HttpMethod.Post, "/v1/devices", new { name }))["id"]?.ToString() ?? "";
     public async Task<string> CreateProject(string name) => (await Json(HttpMethod.Post, "/v1/projects", new { name }))["id"]?.ToString() ?? "";
     public async Task<string> CreateSession(string projectId, string cliSessionId, string desktopSessionId, string title)

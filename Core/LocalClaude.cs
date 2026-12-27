@@ -114,10 +114,24 @@ public sealed class LocalClaude(AppConfig config)
         return index;
     }
 
-    public IReadOnlyList<LocalSession> Sessions()
+    public IReadOnlyList<LocalSession> Sessions() => Read(Group(), TranscriptIndex());
+
+    /// <summary>Conversations of the signed-in account, plus the records the other Claude accounts on this
+    /// computer keep. Transcripts are shared between accounts, records are not: a conversation continued
+    /// under one account leaves a stale record in the others.</summary>
+    public (IReadOnlyList<LocalSession> Mine, IReadOnlyList<LocalSession> Others) AllSessions()
     {
         var group = Group();
         var transcripts = TranscriptIndex();
+        var root = Path.GetDirectoryName(Path.GetDirectoryName(group)!)!;
+        var others = Directory.GetDirectories(root).SelectMany(Directory.GetDirectories)
+            .Where(x => !Path.GetFullPath(x).Equals(Path.GetFullPath(group), StringComparison.OrdinalIgnoreCase))
+            .SelectMany(x => Read(x, transcripts)).ToArray();
+        return (Read(group, transcripts), others);
+    }
+
+    private static IReadOnlyList<LocalSession> Read(string group, Dictionary<string, string> transcripts)
+    {
         var result = new List<LocalSession>();
         foreach (var metaPath in Directory.GetFiles(group, "local_*.json"))
         {

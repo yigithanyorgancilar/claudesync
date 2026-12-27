@@ -30,13 +30,18 @@ create table if not exists public.sessions (
 create table if not exists public.session_versions (
   id uuid primary key default gen_random_uuid(),
   session_id uuid not null references public.sessions(id) on delete cascade,
-  parent_version_id uuid references public.session_versions(id),
+  parent_version_id uuid references public.session_versions(id) on delete set null,
   transcript_hash text not null check (transcript_hash ~ '^[0-9a-f]{64}$'),
   package_hash text not null check (package_hash ~ '^[0-9a-f]{64}$'),
   blob_key text not null unique,
   author_device_id uuid not null references public.devices(id),
   created_at timestamptz not null default now()
 );
+
+-- Old versions are pruned (see prune_versions), so a version may outlive its parent.
+alter table public.session_versions drop constraint if exists session_versions_parent_version_id_fkey;
+alter table public.session_versions add constraint session_versions_parent_version_id_fkey
+  foreign key (parent_version_id) references public.session_versions(id) on delete set null;
 
 do $$ begin
   if not exists (select 1 from pg_constraint where conname = 'sessions_head_version_fk') then
@@ -140,3 +145,30 @@ end;
 $$;
 revoke all on function public.publish_version(uuid,uuid,uuid,text,text,text,uuid) from public, anon, authenticated;
 grant execute on function public.publish_version(uuid,uuid,uuid,text,text,text,uuid) to service_role;
+
+-- Retention: a conversation keeps every version from the last p_window, and never fewer than its newest
+-- p_keep versions, so a conversation left alone for days still has its last few backups. Runs after each
+-- publish; returns the storage keys of the deleted versions so the Worker can remove their packages.
+create or replace function public.prune_versions(
+  p_session_id uuid,
+  p_keep integer default 5,
+  p_window interval default interval '24 hours'
+) returns setof text
+language sql security definer set search_path = public
+as $$
+  with ranked as (
+    select v.id, v.created_at, row_number() over (order by v.created_at desc, v.id desc) as n
+    from public.session_versions v
+    where v.session_id = p_session_id
+  ), doomed as (
+    select r.id from ranked r
+    where r.n > greatest(p_keep, 1)
+      and r.created_at < now() - p_window
+      and r.id is distinct from (select s.head_version_id from public.sessions s where s.id = p_session_id)
+  )
+  delete from public.session_versions v using doomed d
+  where v.id = d.id
+  returning v.blob_key;
+$$;
+revoke all on function public.prune_versions(uuid,integer,interval) from public, anon, authenticated;
+grant execute on function public.prune_versions(uuid,integer,interval) to service_role;

@@ -126,7 +126,8 @@ Claude Desktop session record  ─▶ R2: zip per version           ─▶  proj
 - **Unofficial.** It relies on Claude Desktop's undocumented local files; a Claude update may require a ClaudeSync
   update. Not affiliated with or endorsed by Anthropic.
 - Conversations are stored in your own R2 bucket **without end-to-end encryption**.
-- Each conversation package is limited to 100 MB.
+- A conversation's text is limited to 100 MB per upload. Screenshots don't count: in conversations over 100 MB each
+  image is uploaded once and stored separately (needs ClaudeSync 2.2 on every computer and the 2.2 server).
 
 ## Related
 

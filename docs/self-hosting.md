@@ -10,6 +10,10 @@ you own then connects to it.
 | Cloudflare R2 | The conversation packages (zip) | 10 GB storage |
 | Cloudflare Worker | The small API the app talks to (`server/worker.js`) | 100k requests/day |
 
+Each upload is kept as a version you can restore from the app's backups. The server keeps every version from
+the last 24 hours and always at least the newest 5 per conversation; older ones are deleted when the next
+version arrives (change `p_keep` / `p_window` in `prune_versions` in `server/schema.sql` to keep more).
+
 You need: a Google account, a Supabase account, a Cloudflare account and [Node.js](https://nodejs.org) (for the
 `npx wrangler` command). Everything below happens in your browser and one terminal window.
 
@@ -80,6 +84,10 @@ That's it. Add a conversation on one computer and it shows up on the other.
 
 When a new release changes `server/worker.js`, run `npx wrangler deploy` again in the `server` folder. If
 `server/schema.sql` changed, run it again in the SQL editor (it is safe to re-run).
+
+**2.2** needs both: the Worker stores the images of conversations over 100 MB separately, and the schema adds
+the retention of old versions. Update ClaudeSync on every computer too: 2.1 cannot open the new large-conversation
+packages (it reports "Cloud package could not be verified" instead of writing anything).
 
 ## Troubleshooting
 

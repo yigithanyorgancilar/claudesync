@@ -1,5 +1,7 @@
+using System.IO.Compression;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace ClaudeSync;
@@ -23,6 +25,9 @@ public sealed record BackupItem(string SessionId, string Source, string Referenc
 public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude claude, string home, Func<ClaudeSnapshot>? processes = null)
 {
     public const long MaxPackageBytes = 100L * 1024 * 1024;
+    /// <summary>Largest package one upload may carry (the Worker's request limit). Bigger conversations move
+    /// their images out into blobs (package version 2).</summary>
+    public long PackageLimit { get; init; } = MaxPackageBytes;
     /// <summary>A conversation that is open in Claude is uploaded only after it has been quiet this long.</summary>
     public TimeSpan IdleTime { get; init; } = TimeSpan.FromSeconds(30);
     public Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
@@ -35,7 +40,9 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     public SyncState LoadState() => Store.Load<SyncState>(StatePath);
     public ClaudeSnapshot Processes() => (processes ?? ClaudeProcesses.Snapshot)();
 
-    private sealed record Context(Dictionary<string, JsonNode> Cloud, SyncState State, ClaudeSnapshot Processes, IReadOnlyList<LocalSession> Local);
+    /// <param name="Others">Records kept by the other Claude accounts signed in on this computer.</param>
+    private sealed record Context(Dictionary<string, JsonNode> Cloud, SyncState State, ClaudeSnapshot Processes,
+        IReadOnlyList<LocalSession> Local, IReadOnlyList<LocalSession> Others);
 
     private sealed record LocalCopy(LocalSession Session, Transcript Current, IReadOnlyDictionary<string, byte[]> Prior,
         HashSet<string> Ids, DateTime TranscriptWrite, DateTime LastWrite)
@@ -56,7 +63,8 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         var library = await cloud.Library();
         var sessions = new Dictionary<string, JsonNode>();
         foreach (var node in library["sessions"]?.AsArray() ?? []) if (node is not null) sessions[P(node, "id")] = node;
-        return new(sessions, LoadState(), Processes(), claude.Sessions());
+        var (mine, others) = claude.AllSessions();
+        return new(sessions, LoadState(), Processes(), mine, others);
     }
 
     /// <summary>The Desktop conversation behind a subscription: by Desktop id first, then by any of its transcript ids.</summary>
@@ -66,6 +74,40 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         return local.FirstOrDefault(x => desktopId.Length > 0 && x.DesktopId == desktopId)
             ?? local.FirstOrDefault(x => x.Owns(sub.CliSessionId));
     }
+
+    /// <summary>
+    /// The fullest copy of the conversation on this computer. Usually the signed-in account's record, but if
+    /// the conversation was continued under another Claude account (e.g. after hitting a usage limit) that
+    /// account's record points at the newer transcripts and the signed-in one only at the older ones.
+    /// Another account's copy is taken only if it holds everything the signed-in one does and more: activity
+    /// times cannot decide this, Claude Desktop bumps them when a stale record is merely opened.
+    /// </summary>
+    private static LocalCopy? FullestCopy(Subscription sub, JsonNode? cloudSession, LocalSession? session, IReadOnlyList<LocalSession> others)
+    {
+        var desktopId = P(cloudSession, "desktop_session_id");
+        var copy = session?.TranscriptPath is null ? null : ReadLocal(session);
+        foreach (var other in others.Where(x => x.TranscriptPath is not null && ((desktopId.Length > 0 && x.DesktopId == desktopId) || x.Owns(sub.CliSessionId))))
+        {
+            if (copy is not null && TranscriptIds(copy.Session).SetEquals(TranscriptIds(other))) continue; // same files, same entries
+            var candidate = ReadLocal(other);
+            if (copy is null || (candidate.Ids.Count > copy.Ids.Count && copy.Ids.IsSubsetOf(candidate.Ids))) copy = candidate;
+        }
+        return copy;
+    }
+
+    /// <summary>The transcripts on disk that a record covers.</summary>
+    private static HashSet<string> TranscriptIds(LocalSession session)
+        => new(session.PriorTranscripts.Keys.Append(session.CliId), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// This copy lacks entries the cloud version has and adds nothing: no entry and no transcript the cloud
+    /// version does not already have. That is an older view of the conversation (typically another Claude
+    /// account's record that missed the newer messages), not a change made here. A rewind is a change: it
+    /// starts a new transcript.
+    /// </summary>
+    private static bool OlderView(LocalCopy local, Remote remote)
+        => local.Ids.IsProperSubsetOf(remote.Ids)
+            && TranscriptIds(local.Session).IsSubsetOf(remote.Package.Prior.Keys.Append(remote.Package.CliSessionId).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
     public async Task<IReadOnlyList<SessionReport>> SyncAll(CancellationToken cancel = default)
     {
@@ -116,14 +158,17 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
 
         var head = P(cloudSession, "head_version_id");
         var baseline = context.State.Base.GetValueOrDefault(sub.SessionId) ?? new SyncBase();
+        // session: the signed-in account's record, where downloads are written.
+        // local: the fullest copy on this computer, which may be another account's record (see FullestCopy).
         var session = FindLocal(sub, cloudSession, context.Local);
-        var local = session?.TranscriptPath is null ? null : ReadLocal(session);
+        var local = FullestCopy(sub, cloudSession, session, context.Others);
 
         if (head.Length == 0)
             return local is null
                 ? Of(SyncStatus.MissingLocal, L.NeverUploaded)
                 : await Upload(sub, map, local, "", baseline, context, userInitiated: resolution != Resolution.Auto);
 
+        Remote? remote = null;
         if (resolution == Resolution.Auto && local is not null && head == baseline.Head)
         {
             if (baseline.Sig is null && local.Prior.Count == 0 && baseline.Hash == Transcript.LegacyHash(local.Current.Bytes, local.Session.Cwd))
@@ -131,20 +176,32 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
                 baseline.Sig = local.Sig; // state written by version 1
                 context.State.Base[sub.SessionId] = baseline;
             }
-            if (baseline.Sig == local.Sig) return Of(SyncStatus.UpToDate); // opening a conversation does not count
-            // Nobody else published since we last agreed, so whatever changed here — new messages or a
-            // rewind that dropped some — is the conversation's current state.
-            if (baseline.Sig is not null) return await Upload(sub, map, local, head, baseline, context, userInitiated: false);
+            if (baseline.Sig == local.Sig)
+            {
+                // Opening a conversation does not count. But each Claude account keeps its own record of the
+                // conversation (title, activity time…): after switching accounts it can lag behind the cloud
+                // even though the shared transcript is identical.
+                if (!RecordBehind(session, CachedMeta(sub.SessionId, head))) return Of(SyncStatus.UpToDate);
+            }
+            else if (baseline.Sig is not null)
+            {
+                // Nobody else published since we last agreed, so whatever changed here — new messages or a
+                // rewind that dropped some — is the conversation's current state. Except an older view of the
+                // conversation: uploading it would drop the newer messages. Compare entries below instead.
+                remote = await FetchOrNull(sub, cloudSession, head);
+                if (remote is null || !OlderView(local, remote))
+                    return await Upload(sub, map, local, head, baseline, context, userInitiated: false);
+            }
         }
 
-        Remote remote;
-        try { remote = await Fetch(sub, cloudSession, head); }
-        catch (CloudException ex) when (ex.Status == HttpStatusCode.NotFound && local is not null)
+        if (remote is null)
         {
-            // The newest cloud version lost its package, so nothing can ever be downloaded from it.
-            // Publish this computer's copy on top; earlier versions stay in Backups.
-            Store.Log($"Sync {sub.SessionId}: head {head} has no package, publishing the local copy");
-            return await Upload(sub, map, local, head, baseline, context, userInitiated: resolution != Resolution.Auto);
+            remote = await FetchOrNull(sub, cloudSession, head);
+            if (remote is null)
+            {
+                if (local is null) throw new CloudException(L.VersionNotFound, HttpStatusCode.NotFound);
+                return await Upload(sub, map, local, head, baseline, context, userInitiated: resolution != Resolution.Auto);
+            }
         }
         if (local is null) return Install(sub, map, session, remote, context, remote.Ids.Count);
 
@@ -152,6 +209,8 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         var remoteOnly = remote.Ids.Count(id => !local.Ids.Contains(id));
         if (localOnly == 0 && remoteOnly == 0)
         {
+            if (resolution != Resolution.KeepLocal && RecordBehind(session, remote.Package.Meta))
+                return RefreshRecord(sub, map, session, remote, context);
             context.State.Base[sub.SessionId] = new SyncBase { Head = head, Hash = remote.Hash, Sig = remote.Sig, SyncedAt = DateTimeOffset.Now };
             return Of(SyncStatus.UpToDate);
         }
@@ -210,12 +269,56 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         return new SessionReport { Status = SyncStatus.Downloaded, RemoteOnly = remoteOnly };
     }
 
-    private byte[] PackLocal(LocalCopy local, ProjectMap map, string parentHash, string? replaces = null)
+    private static readonly TimeSpan RecordSlack = TimeSpan.FromMinutes(1);
+
+    /// <summary>The cloud has newer activity than this record of the conversation.</summary>
+    private static bool RecordOutdated(LocalSession session, JsonNode? cloudMeta)
+        => long.TryParse(P(cloudMeta, "lastActivityAt"), out var cloud)
+            && cloud - session.LastActivity.ToUnixTimeMilliseconds() > RecordSlack.TotalMilliseconds;
+
+    /// <summary>The signed-in account has no record of the conversation, or an outdated one: older activity, or
+    /// pointing at an earlier transcript than the cloud version (its activity time alone is not reliable).</summary>
+    private static bool RecordBehind(LocalSession? session, JsonNode? cloudMeta)
+        => session?.TranscriptPath is null
+            || (P(cloudMeta, "cliSessionId") is { Length: > 0 } cli && !cli.Equals(session.CliId, StringComparison.OrdinalIgnoreCase))
+            || RecordOutdated(session, cloudMeta);
+
+    /// <summary>session.json of the cached package for the cloud head, read without unpacking the transcript.</summary>
+    private JsonNode? CachedMeta(string sessionId, string head)
+    {
+        var path = CachePath(sessionId, head);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var zip = ZipFile.OpenRead(path);
+            if (zip.GetEntry("session.json") is not { } entry) return null;
+            using var stream = entry.Open();
+            return JsonNode.Parse(stream);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException) { return null; }
+    }
+
+    /// <summary>Transcripts already agree; only this account's record of the conversation is behind.</summary>
+    private SessionReport RefreshRecord(Subscription sub, ProjectMap map, LocalSession? session, Remote remote, Context context)
+    {
+        if (InstallBlocker(sub, session, context.Processes) is { } reason)
+            return new SessionReport { Status = SyncStatus.PendingDownload, Message = L.RecordOutdated + reason, RemoteHead = remote.Head };
+        // If the cloud version moved to a new transcript (rewind, or continued under another account), the
+        // record must point at it: do the full write.
+        var sameTranscript = session?.TranscriptPath is not null
+            && remote.Package.CliSessionId.Equals(session.CliId, StringComparison.OrdinalIgnoreCase);
+        WriteToClaude(sub, map, session, remote.Package, recordOnly: sameTranscript);
+        context.State.Base[sub.SessionId] = new SyncBase { Head = remote.Head, Hash = remote.Hash, Sig = remote.Sig, SyncedAt = DateTimeOffset.Now };
+        return Of(SyncStatus.Downloaded);
+    }
+
+    /// <param name="blobs">If given, images are moved out of the transcripts into it (see <see cref="Package"/>).</param>
+    private byte[] PackLocal(LocalCopy local, ProjectMap map, string parentHash, string? replaces = null, Dictionary<string, byte[]>? blobs = null)
     {
         var session = local.Session;
         var cwd = session.Cwd.Length > 0 ? session.Cwd : map.Path;
         return Package.Pack(Store.ReadShared(session.MetaPath), local.Current.Bytes, cwd,
-            Path.GetFileName(Path.GetDirectoryName(session.TranscriptPath)) ?? "", parentHash, replaces, local.Prior);
+            Path.GetFileName(Path.GetDirectoryName(session.TranscriptPath)) ?? "", parentHash, replaces, local.Prior, blobs);
     }
 
     private async Task<SessionReport> Upload(Subscription sub, ProjectMap map, LocalCopy local, string expectedHead, SyncBase baseline, Context context,
@@ -226,10 +329,15 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         if ((open && quiet < IdleTime) || (!userInitiated && quiet < TimeSpan.FromSeconds(3)))
             return Of(SyncStatus.WaitingIdle, L.Typing);
 
-        var package = PackLocal(local, map, baseline.Hash ?? "", replaces);
-        if (package.Length > MaxPackageBytes) return Of(SyncStatus.Error, L.PackageTooBig(package.Length / 1024 / 1024));
+        // Only conversations too big for one upload use the blob format, so smaller ones keep working with
+        // older ClaudeSync versions and servers.
+        var raw = local.Current.Bytes.LongLength + local.Prior.Values.Sum(x => (long)x.Length);
+        var blobs = raw > PackageLimit ? new Dictionary<string, byte[]>(StringComparer.Ordinal) : null;
+        var package = PackLocal(local, map, baseline.Hash ?? "", replaces, blobs);
+        if (package.Length > PackageLimit) return Of(SyncStatus.Error, L.PackageTooBig(package.Length / 1024 / 1024));
         if (File.GetLastWriteTimeUtc(local.Session.TranscriptPath!) != local.TranscriptWrite)
             return Of(SyncStatus.WaitingIdle, L.Typing);
+        if (blobs is { Count: > 0 }) await PushBlobs(sub.SessionId, blobs);
 
         var cwd = local.Session.Cwd.Length > 0 ? local.Session.Cwd : map.Path;
         var hash = Transcript.LegacyHash(local.Current.Bytes, cwd);
@@ -251,8 +359,56 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
             if (Directory.Exists(folder))
                 foreach (var old in Directory.GetFiles(folder, sessionId + "-*.zip")) File.Delete(old);
             Store.Atomic(CachePath(sessionId, head), package);
+            CollectBlobs();
         }
         catch (IOException ex) { Store.Log("Cache write failed: " + ex.Message); }
+    }
+
+    // ---- blobs: images of conversations too big for one upload -----------------------------------------
+
+    private string BlobPath(string id) => Path.Combine(Folder("blobs"), id);
+
+    private void KeepBlob(string id, byte[] content)
+    {
+        if (!File.Exists(BlobPath(id))) Store.Atomic(BlobPath(id), content);
+    }
+
+    /// <summary>Uploads the blobs the cloud does not have yet (each image once, ever) and keeps them locally
+    /// so this computer's own cached package can be opened.</summary>
+    private async Task PushBlobs(string sessionId, Dictionary<string, byte[]> blobs)
+    {
+        foreach (var id in await cloud.MissingBlobs(sessionId, blobs.Keys.ToArray()))
+            if (blobs.TryGetValue(id, out var content)) await cloud.UploadBlob(sessionId, id, content);
+        foreach (var (id, content) in blobs) KeepBlob(id, content);
+    }
+
+    /// <summary>Unpacks a cloud package, downloading the blobs it needs that are not on this computer yet.</summary>
+    private async Task<Package> Open(string sessionId, byte[] blob)
+    {
+        foreach (var id in Package.BlobsOf(blob))
+        {
+            if (File.Exists(BlobPath(id))) continue;
+            var content = await cloud.DownloadBlob(sessionId, id);
+            if (Transcript.Hash(content) != id) throw new InvalidDataException(L.DownloadNotVerified);
+            KeepBlob(id, content);
+        }
+        return Package.Unpack(blob, id => File.ReadAllBytes(BlobPath(id)));
+    }
+
+    /// <summary>Deletes local blobs that no cached or saved-conflict package refers to any more.</summary>
+    private void CollectBlobs()
+    {
+        var folder = Folder("blobs");
+        if (!Directory.Exists(folder)) return;
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var zip in new[] { Folder("cache"), Folder("conflicts") }.Where(Directory.Exists).SelectMany(x => Directory.GetFiles(x, "*.zip")))
+        {
+            try { used.UnionWith(Package.BlobsOf(File.ReadAllBytes(zip))); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException) { return; } // unsure: keep everything
+        }
+        foreach (var file in Directory.GetFiles(folder))
+            if (!used.Contains(Path.GetFileName(file)))
+                try { File.Delete(file); } catch (IOException) { }
     }
 
     private static bool BelongsTo(Package package, Subscription sub, JsonNode? cloudSession)
@@ -261,6 +417,19 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         return (desktopId.Length > 0 && package.SessionId == desktopId)
             || package.CliSessionId.Equals(sub.CliSessionId, StringComparison.OrdinalIgnoreCase)
             || package.Prior.ContainsKey(sub.CliSessionId);
+    }
+
+    /// <summary>The cloud head, or null if its package is gone from storage.</summary>
+    private async Task<Remote?> FetchOrNull(Subscription sub, JsonNode? cloudSession, string head)
+    {
+        try { return await Fetch(sub, cloudSession, head); }
+        catch (CloudException ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            // Nothing can ever be downloaded from this version. The caller publishes this computer's copy
+            // on top; earlier versions stay in Backups.
+            Store.Log($"Sync {sub.SessionId}: head {head} has no package");
+            return null;
+        }
     }
 
     private async Task<Remote> Fetch(Subscription sub, JsonNode? cloudSession, string head)
@@ -277,7 +446,7 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
                 throw new InvalidDataException(L.DownloadNotVerified);
             Cache(sub.SessionId, head, blob);
         }
-        var package = Package.Unpack(blob);
+        var package = await Open(sub.SessionId, blob);
         if (!BelongsTo(package, sub, cloudSession)) throw new InvalidDataException(L.PackageOtherConversation);
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var transcript in package.Transcripts) ids.UnionWith(Transcript.Parse(transcript).Ids);
@@ -297,7 +466,8 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     // Fields tied to this computer's Claude Desktop (Remote Control bridge); never copied from another device.
     private static readonly string[] DeviceKeys = ["bridgeSessionIds", "remoteControlUserEnabled", "remoteControlAutoEligible", "steeredByRemoteClient"];
 
-    private void WriteToClaude(Subscription sub, ProjectMap map, LocalSession? session, Package package)
+    /// <param name="recordOnly">Update Claude Desktop's record of the conversation and leave the transcripts alone.</param>
+    private void WriteToClaude(Subscription sub, ProjectMap map, LocalSession? session, Package package, bool recordOnly = false)
     {
         var metaPath = session?.MetaPath ?? Path.Combine(claude.Group(), package.SessionId + ".json");
         JsonObject? existingMeta = null;
@@ -315,13 +485,15 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         targets[Path.Combine(folder, package.CliSessionId + ".jsonl")] = package.TranscriptBytes;
         var existing = session is null ? [] : session.PriorTranscripts.Values.Prepend(session.TranscriptPath).OfType<string>().ToArray();
         var stale = existing.Where(x => !targets.ContainsKey(x)).ToArray();
+        if (recordOnly) { targets.Clear(); stale = []; }
 
         Backup(sub.CliSessionId, targets.Keys.Concat(stale).Prepend(metaPath).Where(File.Exists));
 
         var source = package.SourceCwd;
         var meta = (JsonObject)Relocate(package.Meta.DeepClone(), source, map.Path)!;
         meta["cwd"] = map.Path;
-        meta["isArchived"] = false;
+        // New messages surface an archived conversation; a plain record refresh keeps what the user chose here.
+        meta["isArchived"] = recordOnly && existingMeta?["isArchived"] is { } archived ? archived.DeepClone() : false;
         meta.Remove("transcriptUnavailable");
         foreach (var key in DeviceKeys)
         {
@@ -419,7 +591,7 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
             "folder" => PackFolder(item.Reference),
             _ => throw new InvalidOperationException(L.UnknownBackup)
         };
-        var package = Package.Unpack(blob);
+        var package = await Open(sub.SessionId, blob);
         if (!BelongsTo(package, sub, cloudSession)) throw new InvalidDataException(L.BackupOtherConversation);
         WriteToClaude(sub, map, session, package);
         return await SyncOne(sub.SessionId, Resolution.KeepLocal);

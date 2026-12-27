@@ -315,6 +315,8 @@ public static class L
     public static string NoVersionId => T("The server did not return a version id.", "Sunucu sürüm numarası döndürmedi.");
     public static string ServerNoDelete => T("The server does not support removing conversations yet. Deploy the latest Worker (server/worker.js).",
         "Sunucu sohbet silmeyi henüz desteklemiyor. Güncel Worker'ı (server/worker.js) yayınla.");
+    public static string ServerNoBlobs => T("This conversation is over 100 MB, so its images are uploaded separately, which needs the server from ClaudeSync 2.2. Deploy the latest Worker (server/worker.js).",
+        "Bu sohbet 100 MB'tan büyük, bu yüzden görselleri ayrı yükleniyor; bunun için ClaudeSync 2.2 sunucusu gerekiyor. Güncel Worker'ı (server/worker.js) yayınla.");
     public static string DesktopDataNotFound => T("Claude Desktop's data folder was not found. You can choose it in Settings.", "Claude Desktop veri klasörü bulunamadı. Ayarlar'dan elle seçebilirsin.");
     public static string AccountFolderNotFound => T("The Claude account folder from Settings was not found.", "Ayarlardaki Claude hesap klasörü bulunamadı.");
     public static string NoCodeConversations => T("Claude Desktop has no Code conversations yet.", "Claude Desktop'ta henüz Code sohbeti yok.");
@@ -332,6 +334,7 @@ public static class L
     public static string NeverUploaded => T("Never uploaded and not found on this computer.", "Sohbet buluta hiç yüklenmemiş ve bu cihazda da bulunamadı.");
     public static string ConflictMessage => T("The conversation continued separately on two computers. Choose which one to keep; the other stays in Backups.",
         "Sohbet iki cihazda ayrı ayrı devam etmiş. Hangisinin korunacağını seç; diğeri yedeklerde kalır.");
+    public static string RecordOutdated => T("This Claude account's copy of the conversation is out of date. ", "Giriş yaptığın Claude hesabındaki bu sohbet kaydı eski. ");
     public static string BlockedDesktop => T("Claude Desktop is open. It is applied automatically when you close it.", "Claude Desktop açık. Kapattığında otomatik uygulanacak.");
     public static string BlockedTerminal => T("The conversation is open in a Claude Code terminal. It is applied when you close that session.",
         "Sohbet bir Claude Code terminalinde açık. Terminal oturumunu kapatınca uygulanacak.");

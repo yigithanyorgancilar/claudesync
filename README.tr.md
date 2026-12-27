@@ -92,6 +92,8 @@ Claude Desktop'ın veri klasörünü Syncthing'e koyma: onları ClaudeSync taş�
 - Resmi değildir; Claude Desktop'ın belgelenmemiş dosyalarını okur, Claude güncellemeleri ClaudeSync güncellemesi
   gerektirebilir. Anthropic ile bağlantısı yoktur.
 - Sohbetler kendi R2 alanında uçtan uca şifrelenmeden durur.
+- Bir sohbetin metni yükleme başına 100 MB ile sınırlı. Ekran görüntüleri buna sayılmaz: 100 MB'ı aşan sohbetlerde her
+  görsel bir kez yüklenip ayrı saklanır (her bilgisayarda ClaudeSync 2.2 ve 2.2 sunucusu gerekir).
 
 ## Destek
 

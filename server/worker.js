@@ -5,6 +5,7 @@
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8" };
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const HASH = /^[0-9a-f]{64}$/;
+const MAX_BODY = 100 * 1024 * 1024; // Cloudflare's request size limit
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
@@ -62,6 +63,36 @@ async function input(request) {
 
 function requiredString(value, max = 120) {
   return typeof value === "string" && value.trim().length > 0 && value.length <= max;
+}
+
+// Cloud backups of a conversation: everything from the last 24 hours, and at least the newest 5 versions.
+// Best effort: a failure here must not fail the upload that triggered it (it is retried on the next one).
+async function prune(env, sessionId) {
+  try {
+    const keys = await supabase(env, null, "/rest/v1/rpc/prune_versions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ p_session_id: sessionId }),
+    }, true);
+    if (Array.isArray(keys) && keys.length) {
+      for (let i = 0; i < keys.length; i += 1000) await env.SESSIONS.delete(keys.slice(i, i + 1000));
+    }
+  } catch (cause) {
+    console.error("Pruning old versions failed", cause);
+  }
+}
+
+async function sha256(bytes) {
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
+function blobPrefix(user, sessionId) {
+  return `${user.id}/${sessionId}/blobs/`;
+}
+
+// Row-level security: a session is visible only to its owner.
+async function ownsSession(env, token, sessionId) {
+  return (await table(env, token, `sessions?id=eq.${sessionId}&select=id`)).length === 1;
 }
 
 async function handle(request, env) {
@@ -132,7 +163,46 @@ async function handle(request, env) {
     await supabase(env, null, `/rest/v1/sessions?id=eq.${sessionId}`, { method: "DELETE", headers: { Prefer: "return=minimal" } }, true);
     const keys = versions.map(v => v.blob_key);
     for (let i = 0; i < keys.length; i += 1000) await env.SESSIONS.delete(keys.slice(i, i + 1000));
+    // Images stored separately for large conversations (see blobs below).
+    let cursor;
+    do {
+      const page = await env.SESSIONS.list({ prefix: blobPrefix(user, sessionId), cursor });
+      if (page.objects.length) await env.SESSIONS.delete(page.objects.map(o => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
     return json({ deleted: sessionId, versions: keys.length });
+  }
+
+  // Blobs: conversations too big for one upload (mostly screenshots) store each image once, by its SHA-256,
+  // and their packages refer to them. Stored per conversation so removing it removes its images.
+  const blobMissing = /^\/v1\/sessions\/([0-9a-f-]{36})\/blobs\/missing$/i.exec(path);
+  if (blobMissing && request.method === "POST") {
+    const sessionId = blobMissing[1];
+    const body = await input(request);
+    const ids = Array.isArray(body.ids) ? body.ids : [];
+    if (!UUID.test(sessionId) || ids.length > 100 || !ids.every(id => typeof id === "string" && HASH.test(id))) return fail("Invalid blob list", 400);
+    if (!(await ownsSession(env, token, sessionId))) return fail("Session not found", 404);
+    const found = await Promise.all(ids.map(id => env.SESSIONS.head(blobPrefix(user, sessionId) + id)));
+    return json({ missing: ids.filter((_, i) => !found[i]) });
+  }
+
+  const blob = /^\/v1\/sessions\/([0-9a-f-]{36})\/blobs\/([0-9a-f]{64})$/i.exec(path);
+  if (blob && (request.method === "PUT" || request.method === "GET")) {
+    const [, sessionId, id] = blob;
+    if (!UUID.test(sessionId)) return fail("Invalid session ID", 400);
+    if (!(await ownsSession(env, token, sessionId))) return fail("Session not found", 404);
+    const key = blobPrefix(user, sessionId) + id.toLowerCase();
+    if (request.method === "GET") {
+      const object = await env.SESSIONS.get(key);
+      if (!object) return fail("Blob not found", 404);
+      return new Response(object.body, { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store" } });
+    }
+    if (Number(request.headers.get("Content-Length") || "0") > MAX_BODY) return fail("Blob exceeds 100 MB", 413);
+    const bytes = await request.arrayBuffer();
+    if (!bytes.byteLength || bytes.byteLength > MAX_BODY) return fail("Blob size invalid", 413);
+    if (await sha256(bytes) !== id.toLowerCase()) return fail("Blob checksum mismatch", 400);
+    await env.SESSIONS.put(key, bytes, { httpMetadata: { contentType: "application/octet-stream" } });
+    return json({ id }, 201);
   }
 
   const versionPut = /^\/v1\/sessions\/([0-9a-f-]{36})\/versions$/i.exec(path);
@@ -152,9 +222,7 @@ async function handle(request, env) {
     if (announced > 100 * 1024 * 1024) return fail("Package exceeds 100 MB", 413);
     const bytes = await request.arrayBuffer();
     if (!bytes.byteLength || bytes.byteLength > 100 * 1024 * 1024) return fail("Package size invalid", 413);
-    const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
-      .map(x => x.toString(16).padStart(2, "0")).join("");
-    if (digest !== packageHash) return fail("Package checksum mismatch", 400);
+    if (await sha256(bytes) !== packageHash) return fail("Package checksum mismatch", 400);
     const blobKey = `${user.id}/${sessionId}/${crypto.randomUUID()}.zip`;
     await env.SESSIONS.put(blobKey, bytes, { httpMetadata: { contentType: "application/zip" } });
     try {
@@ -168,6 +236,7 @@ async function handle(request, env) {
           p_blob_key: blobKey, p_device_id: deviceId,
         }),
       }, true);
+      await prune(env, sessionId);
       return json(result, 201);
     } catch (cause) {
       // Delete the package only on a definite rejection. After a timeout or 5xx the version may have been

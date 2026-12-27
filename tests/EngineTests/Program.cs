@@ -21,6 +21,9 @@ internal static class Program
             await Test("State files from version 1 are migrated without re-uploading", () => MigrateV1State(Path.Combine(root, "4")));
             await Test("A half-written last line is not uploaded", () => PartialLine(Path.Combine(root, "5")));
             await Test("A rewound conversation (new transcript id) keeps syncing", () => Rewound(Path.Combine(root, "7")));
+            await Test("A stale record from another Claude account is refreshed", () => StaleAccountRecord(Path.Combine(root, "10")));
+            await Test("A conversation continued under another Claude account is not overwritten by the stale one", () => ContinuedUnderOtherAccount(Path.Combine(root, "11")));
+            await Test("A conversation bigger than one upload sends its images separately, once each", () => LargeConversation(Path.Combine(root, "12")));
             await Test("A cloud version whose package is gone heals from the local copy", () => MissingPackage(Path.Combine(root, "9")));
             await Test("Removing a conversation in the cloud leaves local files alone", () => RemovedElsewhere(Path.Combine(root, "6")));
             await Test("Uses the Claude account Desktop is signed in with", () => AccountDetection(Path.Combine(root, "8")));
@@ -215,6 +218,160 @@ internal static class Program
         Check(File.ReadAllText(a.TranscriptFor(newCli)).Contains("\"b5\""), "A did not receive b5");
     }
 
+    /// <summary>
+    /// Two Claude accounts on one PC share the transcripts but each keeps its own record of a conversation. After switching
+    /// accounts the record can be days behind while the transcript is identical, so the conversation looked "up to date".
+    /// </summary>
+    private static async Task StaleAccountRecord(string root)
+    {
+        var cloud = new FakeCloud();
+        var a = new Device(root, "A", cloud, "proj");
+        var b = new Device(root, "B", cloud, "proj");
+        a.CreateConversation("m1", "m2");
+        var activity = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        a.SetRecordActivity(activity);
+        cloud.AddSession(Device.SessionId, Device.CliId);
+        a.Subscribe(); b.Subscribe();
+        Is(await a.Sync(), SyncStatus.Uploaded, "A upload");
+        Is(await b.Sync(), SyncStatus.Downloaded, "B download");
+        Is(await b.Sync(), SyncStatus.UpToDate, "B in sync");
+
+        var transcript = b.TranscriptText();
+        b.SetRecordActivity(activity - 7L * 24 * 3600 * 1000); // this account's record is a week old, the transcript is not
+        b.DesktopRunning = true;
+        Is(await b.Sync(), SyncStatus.PendingDownload, "B while Claude Desktop is open");
+        Check(b.RecordActivity() < activity, "the record was written while Claude was open");
+        b.DesktopRunning = false;
+        Is(await b.Sync(), SyncStatus.Downloaded, "B refreshes the record");
+        Check(b.RecordActivity() == activity, "the record is still stale");
+        Check(b.TranscriptText() == transcript, "the transcript was touched by a record refresh");
+        Is(await b.Sync(), SyncStatus.UpToDate, "B afterwards");
+
+        var archived = b.Meta();
+        archived["isArchived"] = true;
+        archived["lastActivityAt"] = activity - 3600 * 1000; // stale again, and archived by the user on this account
+        File.WriteAllText(b.MetaPath, archived.ToJsonString());
+        Is(await b.Sync(), SyncStatus.Downloaded, "B refreshes again");
+        Check(b.Meta()["isArchived"]!.GetValue<bool>(), "a record refresh un-archived the conversation");
+    }
+
+    /// <summary>
+    /// The reported case: a conversation hits the usage limit, the user switches Claude account and continues it (Claude starts
+    /// a new transcript under that account), then switches back. The first account's record still points at the old
+    /// transcript; it used to be taken for a local change and uploaded over the newer messages.
+    /// </summary>
+    private static async Task ContinuedUnderOtherAccount(string root)
+    {
+        const string first = "55555555-5555-5555-5555-555555555555", second = "66666666-6666-6666-6666-666666666666";
+        const long hour = 3600 * 1000;
+        var cloud = new FakeCloud();
+        var a = new Device(root, "A", cloud, "proj");
+        var b = new Device(root, "B", cloud, "proj");
+        a.CreateConversation("m1", "m2");
+        var t0 = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 5 * hour;
+        a.SetRecordActivity(t0);
+        cloud.AddSession(Device.SessionId, Device.CliId);
+        a.Subscribe(); b.Subscribe();
+        Is(await a.Sync(), SyncStatus.Uploaded, "A upload");
+        Is(await b.Sync(), SyncStatus.Downloaded, "B download");
+
+        a.SwitchAccount("acc2");
+        Is(await a.Sync(), SyncStatus.Downloaded, "the conversation is added to the second account");
+        a.Rewind(first, "m2", "n3", "n4");
+        a.SetRecordActivity(t0 + hour);
+        Is(await a.Sync(), SyncStatus.Uploaded, "continued under the second account");
+        var versions = cloud.VersionCount;
+        var secondRecord = a.MetaPath;
+
+        a.SwitchAccount("acc");
+        a.DesktopRunning = true;
+        File.Move(secondRecord, secondRecord + ".away"); // only the stale record is left to look at
+        Is(await a.Sync(), SyncStatus.PendingDownload, "back on the first account, whose record is behind");
+        Check(cloud.VersionCount == versions, "the first account's stale copy was uploaded over the newer messages");
+        File.Move(secondRecord + ".away", secondRecord);
+        a.SetRecordActivity(t0 + 3 * hour); // merely opening the stale conversation bumps its activity time
+        Is(await a.Sync(), SyncStatus.PendingDownload, "still behind although its activity time is newer");
+        Check(cloud.VersionCount == versions, "a stale copy with a bumped activity time was uploaded");
+        a.DesktopRunning = false;
+        Is(await a.Sync(), SyncStatus.Downloaded, "the first account's record is brought up to date");
+        Check(a.Meta()["cliSessionId"]!.ToString() == first, "the first account still points at the old transcript");
+        Is(await a.Sync(), SyncStatus.UpToDate, "A afterwards");
+
+        // Same, but switching back before the second account's messages were uploaded.
+        a.SwitchAccount("acc2");
+        Is(await a.Sync(), SyncStatus.UpToDate, "second account");
+        a.Rewind(second, "n4", "x5");
+        a.SetRecordActivity(t0 + 2 * hour);
+        a.SwitchAccount("acc");
+        Is(await a.Sync(), SyncStatus.Uploaded, "the newest copy on this computer is uploaded whichever account holds it");
+        Is(await a.Sync(), SyncStatus.Downloaded, "and the signed-in account's record follows");
+        Check(a.Meta()["cliSessionId"]!.ToString() == second, "the first account does not point at the newest transcript");
+        Is(await a.Sync(), SyncStatus.UpToDate, "A at the end");
+        Is(await b.Sync(), SyncStatus.Downloaded, "B receives the messages written under the second account");
+        Check(File.ReadAllText(b.TranscriptFor(second)).Contains("\"x5\""), "B did not receive x5");
+
+        // The other way round: the signed-in account is the stale one, even though its activity time is the newest.
+        const string third = "77777777-7777-7777-7777-777777777777";
+        a.Rewind(third, "x5", "y6");
+        a.SetRecordActivity(t0 + 4 * hour);
+        Is(await a.Sync(), SyncStatus.Uploaded, "first account continues");
+        versions = cloud.VersionCount;
+        a.SwitchAccount("acc2");
+        a.SetRecordActivity(t0 + 5 * hour);
+        a.DesktopRunning = true;
+        Is(await a.Sync(), SyncStatus.PendingDownload, "second account opened its stale record");
+        Check(cloud.VersionCount == versions, "the second account's stale copy was uploaded");
+        a.DesktopRunning = false;
+        Is(await a.Sync(), SyncStatus.Downloaded, "second account's record is brought up to date");
+        Check(a.Meta()["cliSessionId"]!.ToString() == third, "the second account does not point at the newest transcript");
+        Is(await a.Sync(), SyncStatus.UpToDate, "second account at the end");
+    }
+
+    private static string Screenshot(int seed)
+    {
+        var bytes = new byte[45_000];
+        new Random(seed).NextBytes(bytes);
+        return Convert.ToBase64String(bytes); // 60 000 characters, with plenty of + and /
+    }
+
+    /// <summary>A conversation full of screenshots is bigger than one upload may be: its images travel separately, once each.</summary>
+    private static async Task LargeConversation(string root)
+    {
+        const long limit = 64 * 1024;
+        var cloud = new FakeCloud { Limit = limit };
+        var a = new Device(root, "A", cloud, "proj") { PackageLimit = limit };
+        var b = new Device(root, "B", cloud, @"other\proj") { PackageLimit = limit };
+        a.CreateConversation("m1");
+        a.AppendImage("i1", Screenshot(1));
+        a.AppendImage("i2", Screenshot(1)); // Claude repeats the same screenshot in several entries
+        a.AppendImage("i3", Screenshot(2));
+        cloud.AddSession(Device.SessionId, Device.CliId);
+        a.Subscribe(); b.Subscribe();
+        Is(await a.Sync(), SyncStatus.Uploaded, "A uploads a conversation bigger than one upload");
+        Check(cloud.BlobUploads == 2, $"expected each image to be uploaded once, got {cloud.BlobUploads} uploads");
+        Check(cloud.LargestUpload <= limit, "the package still carried the images");
+        Is(await b.Sync(), SyncStatus.Downloaded, "B downloads it");
+        var expected = Transcript.Relocate(File.ReadAllBytes(a.TranscriptPath), a.ProjectPath, b.ProjectPath);
+        Check(File.ReadAllBytes(b.TranscriptPath).AsSpan().SequenceEqual(expected), "B's transcript differs from A's");
+        Is(await b.Sync(), SyncStatus.UpToDate, "B afterwards");
+
+        a.Append("m2");
+        Is(await a.Sync(), SyncStatus.Uploaded, "A continues");
+        Check(cloud.BlobUploads == 2, "images already in the cloud were uploaded again");
+        Is(await b.Sync(), SyncStatus.Downloaded, "B gets the new message");
+        b.AppendImage("b1", Screenshot(3));
+        Is(await b.Sync(), SyncStatus.Uploaded, "B adds a screenshot");
+        Check(cloud.BlobUploads == 3, $"expected only the new image to be uploaded, got {cloud.BlobUploads} uploads");
+        Is(await a.Sync(), SyncStatus.Downloaded, "A gets it");
+        Check(a.TranscriptText().Contains(Screenshot(3)), "A did not receive B's screenshot");
+        Is(await a.Sync(), SyncStatus.UpToDate, "A afterwards");
+
+        var c = new Device(root, "C", cloud, "proj") { PackageLimit = limit };
+        c.Subscribe();
+        Is(await c.Sync(), SyncStatus.Downloaded, "a new computer downloads the images from the cloud");
+        Check(c.TranscriptText().Contains(Screenshot(1)) && !c.TranscriptText().Contains("@@csb:"), "C's transcript is not complete");
+    }
+
     /// <summary>The version row exists but its zip is gone: the Worker deleted it after a timed-out publish that had in fact committed.</summary>
     private static async Task MissingPackage(string root)
     {
@@ -367,8 +524,15 @@ internal sealed class Device
     public string Name { get; }
     public string Home { get; }
     public string ProjectPath { get; }
-    private string Group { get; }
+    private string Group { get; set; }
     private string ProjectsRoot { get; }
+    /// <summary>Signs Claude Desktop in with another account: same transcripts, separate conversation records.</summary>
+    public void SwitchAccount(string account)
+    {
+        config.AccountId = account;
+        Group = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(Group)!)!, account, "ws");
+        Directory.CreateDirectory(Group);
+    }
     public bool DesktopRunning { get; set; }
     public bool SessionOpen { get; set; }
     public string MetaPath => Path.Combine(Group, DesktopId + ".json");
@@ -394,8 +558,9 @@ internal sealed class Device
         };
     }
 
+    public long PackageLimit { get; init; } = SyncEngine.MaxPackageBytes;
     public SyncEngine Engine() => new(config, cloud, new LocalClaude(config), Home, () => new ClaudeSnapshot(Processes()))
-        { UtcNow = () => now };
+        { UtcNow = () => now, PackageLimit = PackageLimit };
     private List<ClaudeProcess> Processes()
     {
         var list = new List<ClaudeProcess>();
@@ -427,6 +592,15 @@ internal sealed class Device
             lastId = File.ReadAllLines(TranscriptPath).Select(l => { try { return JsonNode.Parse(l)?["uuid"]?.ToString(); } catch { return null; } }).LastOrDefault(x => x is not null) ?? "";
         foreach (var id in ids) { AppendRaw(Line(id, lastId)); lastId = id; }
     }
+    /// <summary>An entry with a screenshot, written the way Claude Code writes it (no escaping of + and /).</summary>
+    public void AppendImage(string id, string base64)
+    {
+        if (lastId.Length == 0) Append();
+        AppendRaw(new JsonObject { ["parentUuid"] = lastId.Length == 0 ? null : lastId, ["type"] = "user", ["uuid"] = id, ["cwd"] = ProjectPath, ["sessionId"] = current,
+            ["timestamp"] = DateTime.UtcNow.ToString("O"), ["message"] = new JsonObject { ["role"] = "user", ["content"] = new JsonArray(new JsonObject
+            { ["type"] = "image", ["source"] = new JsonObject { ["type"] = "base64", ["media_type"] = "image/png", ["data"] = base64 } }) } }.ToJsonString(Store.CompactJson));
+        lastId = id;
+    }
     public void AppendRaw(string line, bool newline = true)
     {
         File.AppendAllText(TranscriptPath, line + (newline ? "\n" : ""));
@@ -441,6 +615,8 @@ internal sealed class Device
             AppendRaw(line);
     }
     public string TranscriptText() => File.ReadAllText(TranscriptPath);
+    public void SetRecordActivity(long ms) { var meta = Meta(); meta["lastActivityAt"] = ms; File.WriteAllText(MetaPath, meta.ToJsonString()); }
+    public long RecordActivity() => Meta()["lastActivityAt"]!.GetValue<long>();
     public JsonObject Meta() => (JsonObject)JsonNode.Parse(File.ReadAllText(MetaPath))!;
 
     /// <summary>What Claude Desktop does on rewind: keep the old transcript only up to the fork point, start a new
@@ -476,6 +652,10 @@ internal sealed class FakeCloud : ICloudApi
     private sealed class Session { public string Head = ""; public string Cli = ""; public readonly List<JsonObject> Versions = []; }
     private readonly Dictionary<string, Session> sessions = [];
     private readonly Dictionary<string, byte[]> blobs = [];
+    private readonly Dictionary<string, byte[]> images = [];
+    public long Limit { get; init; } = long.MaxValue;
+    public int BlobUploads { get; private set; }
+    public long LargestUpload { get; private set; }
     public int VersionCount => sessions.Values.Sum(x => x.Versions.Count);
     public int Downloads { get; private set; }
     public string Head(string id) => sessions[id].Head;
@@ -501,7 +681,9 @@ internal sealed class FakeCloud : ICloudApi
     {
         var s = sessions[sessionId];
         if (expectedHead != s.Head) throw new CloudException("head moved", HttpStatusCode.Conflict);
-        Package.Unpack(package);
+        if (package.Length > Limit) throw new CloudException("Package exceeds 100 MB (HTTP 413)", HttpStatusCode.RequestEntityTooLarge);
+        LargestUpload = Math.Max(LargestUpload, package.Length);
+        Package.Unpack(package, id => images[id]); // every blob must have been uploaded first
         var id = Guid.NewGuid().ToString();
         blobs[id] = package;
         s.Versions.Add(new JsonObject { ["id"] = id, ["package_hash"] = Transcript.Hash(package), ["transcript_hash"] = transcriptHash,
@@ -509,4 +691,15 @@ internal sealed class FakeCloud : ICloudApi
         s.Head = id;
         return Task.FromResult(id);
     }
+    public Task<IReadOnlyList<string>> MissingBlobs(string sessionId, IReadOnlyList<string> ids)
+        => Task.FromResult<IReadOnlyList<string>>(ids.Where(x => !images.ContainsKey(x)).ToArray());
+    public Task UploadBlob(string sessionId, string id, byte[] content)
+    {
+        if (Transcript.Hash(content) != id) throw new CloudException("Blob checksum mismatch (HTTP 400)", HttpStatusCode.BadRequest);
+        BlobUploads++;
+        images[id] = content;
+        return Task.CompletedTask;
+    }
+    public Task<byte[]> DownloadBlob(string sessionId, string id)
+        => images.TryGetValue(id, out var content) ? Task.FromResult(content) : throw new CloudException("Blob not found (HTTP 404)", HttpStatusCode.NotFound);
 }
