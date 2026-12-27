@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net;
 using System.Text;
@@ -44,18 +45,57 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     private sealed record Context(Dictionary<string, JsonNode> Cloud, SyncState State, ClaudeSnapshot Processes,
         IReadOnlyList<LocalSession> Local, IReadOnlyList<LocalSession> Others);
 
-    private sealed record LocalCopy(LocalSession Session, Transcript Current, IReadOnlyDictionary<string, byte[]> Prior,
-        HashSet<string> Ids, DateTime TranscriptWrite, DateTime LastWrite)
+    // Sync runs every minute and conversations can be hundreds of MB (screenshots). Decisions need only the
+    // entry ids, so those are cached per file and per cloud version; contents are read only to upload or write.
+
+    /// <summary>A conversation on this computer. Its transcripts are read only when needed (upload, conflict copy).</summary>
+    private sealed class LocalCopy(LocalSession session, HashSet<string> ids, DateTime transcriptWrite, DateTime lastWrite)
     {
-        public string Sig { get; } = Transcript.Signature(Ids);
+        public LocalSession Session { get; } = session;
+        public HashSet<string> Ids { get; } = ids;
+        public string Sig { get; } = Transcript.Signature(ids);
+        public DateTime TranscriptWrite { get; } = transcriptWrite;
+        public DateTime LastWrite { get; } = lastWrite;
+        private Transcript? current;
+        private Dictionary<string, byte[]>? prior;
+        public Transcript Current => current ??= Transcript.Parse(Store.ReadShared(Session.TranscriptPath!), trimPartialTail: true);
+        public IReadOnlyDictionary<string, byte[]> Prior => prior ??= Session.PriorTranscripts.ToDictionary(
+            x => x.Key, x => Transcript.Parse(Store.ReadShared(x.Value), trimPartialTail: true).Bytes, StringComparer.OrdinalIgnoreCase);
     }
 
-    private sealed record Remote(string Head, byte[] Blob, Package Package, HashSet<string> Ids)
+    /// <summary>What sync decisions need from a cloud version, kept per cached package (a version never changes).</summary>
+    private sealed record RemoteSummary(string SessionId, string CliSessionId, HashSet<string> TranscriptIds, HashSet<string> Ids,
+        string Sig, string Hash, JsonNode Meta);
+
+    /// <summary>A cloud version. The package itself is unpacked only to write it into Claude's files.</summary>
+    private sealed class Remote(string head, string cachePath, RemoteSummary summary, Func<Task<Package>> load)
     {
-        public string Sig { get; } = Transcript.Signature(Ids);
-        private string? hash;
+        public string Head { get; } = head;
+        public HashSet<string> Ids => summary.Ids;
+        public string Sig => summary.Sig;
         /// <summary>Server-compatible transcript hash of this version.</summary>
-        public string Hash => hash ??= Transcript.LegacyHash(Package.TranscriptBytes, Package.SourceCwd);
+        public string Hash => summary.Hash;
+        public JsonNode Meta => summary.Meta;
+        public string CliSessionId => summary.CliSessionId;
+        /// <summary>Current and earlier transcript ids of this version.</summary>
+        public HashSet<string> TranscriptIds => summary.TranscriptIds;
+        public byte[] Blob => File.ReadAllBytes(cachePath);
+        private Package? package;
+        public async Task<Package> Package() => package ??= await load();
+    }
+
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Write, HashSet<string> Ids)> ScannedIds = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, RemoteSummary> Summaries = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Entry ids of a transcript file, scanned again only when its size or write time changes.</summary>
+    private static HashSet<string> IdsOf(string path)
+    {
+        var file = new FileInfo(path);
+        var (length, write) = (file.Length, file.LastWriteTimeUtc);
+        if (ScannedIds.TryGetValue(path, out var known) && known.Length == length && known.Write == write) return known.Ids;
+        var ids = Transcript.ScanIds(path);
+        ScannedIds[path] = (length, write, ids);
+        return ids;
     }
 
     private async Task<Context> Load()
@@ -107,7 +147,7 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     /// </summary>
     private static bool OlderView(LocalCopy local, Remote remote)
         => local.Ids.IsProperSubsetOf(remote.Ids)
-            && TranscriptIds(local.Session).IsSubsetOf(remote.Package.Prior.Keys.Append(remote.Package.CliSessionId).ToHashSet(StringComparer.OrdinalIgnoreCase));
+            && TranscriptIds(local.Session).IsSubsetOf(remote.TranscriptIds);
 
     public async Task<IReadOnlyList<SessionReport>> SyncAll(CancellationToken cancel = default)
     {
@@ -171,7 +211,7 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         Remote? remote = null;
         if (resolution == Resolution.Auto && local is not null && head == baseline.Head)
         {
-            if (baseline.Sig is null && local.Prior.Count == 0 && baseline.Hash == Transcript.LegacyHash(local.Current.Bytes, local.Session.Cwd))
+            if (baseline.Sig is null && local.Session.PriorTranscripts.Count == 0 && baseline.Hash == Transcript.LegacyHash(local.Current.Bytes, local.Session.Cwd))
             {
                 baseline.Sig = local.Sig; // state written by version 1
                 context.State.Base[sub.SessionId] = baseline;
@@ -203,14 +243,14 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
                 return await Upload(sub, map, local, head, baseline, context, userInitiated: resolution != Resolution.Auto);
             }
         }
-        if (local is null) return Install(sub, map, session, remote, context, remote.Ids.Count);
+        if (local is null) return await Install(sub, map, session, remote, context, remote.Ids.Count);
 
         var localOnly = local.Ids.Count(id => !remote.Ids.Contains(id));
         var remoteOnly = remote.Ids.Count(id => !local.Ids.Contains(id));
         if (localOnly == 0 && remoteOnly == 0)
         {
-            if (resolution != Resolution.KeepLocal && RecordBehind(session, remote.Package.Meta))
-                return RefreshRecord(sub, map, session, remote, context);
+            if (resolution != Resolution.KeepLocal && RecordBehind(session, remote.Meta))
+                return await RefreshRecord(sub, map, session, remote, context);
             context.State.Base[sub.SessionId] = new SyncBase { Head = head, Hash = remote.Hash, Sig = remote.Sig, SyncedAt = DateTimeOffset.Now };
             return Of(SyncStatus.UpToDate);
         }
@@ -221,7 +261,7 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         // dropped entries, e.g. the other computer rewound or resolved a conflict the other way).
         var unchangedHere = baseline.Sig is not null && local.Sig == baseline.Sig;
         if (resolution == Resolution.TakeCloud || localOnly == 0 || unchangedHere)
-            return Install(sub, map, session, remote, context, remoteOnly);
+            return await Install(sub, map, session, remote, context, remoteOnly);
 
         SaveConflict(sub, map, local, remote, baseline);
         return new SessionReport
@@ -236,16 +276,9 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         var transcriptWrite = File.GetLastWriteTimeUtc(session.TranscriptPath!);
         var lastWrite = new[] { transcriptWrite, File.Exists(session.MetaPath) ? File.GetLastWriteTimeUtc(session.MetaPath) : DateTime.MinValue }
             .Concat(session.PriorTranscripts.Values.Select(File.GetLastWriteTimeUtc)).Max();
-        var current = Transcript.Parse(Store.ReadShared(session.TranscriptPath!), trimPartialTail: true);
-        var ids = new HashSet<string>(current.Ids, StringComparer.Ordinal);
-        var prior = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (id, path) in session.PriorTranscripts)
-        {
-            var parsed = Transcript.Parse(Store.ReadShared(path), trimPartialTail: true);
-            prior[id] = parsed.Bytes;
-            ids.UnionWith(parsed.Ids);
-        }
-        return new(session, current, prior, ids, transcriptWrite, lastWrite);
+        var ids = new HashSet<string>(IdsOf(session.TranscriptPath!), StringComparer.Ordinal);
+        foreach (var path in session.PriorTranscripts.Values) ids.UnionWith(IdsOf(path));
+        return new(session, ids, transcriptWrite, lastWrite);
     }
 
     /// <summary>Why a cloud version cannot be written into Claude's files right now, or null if it can.</summary>
@@ -260,11 +293,11 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
         return null;
     }
 
-    private SessionReport Install(Subscription sub, ProjectMap map, LocalSession? session, Remote remote, Context context, int remoteOnly)
+    private async Task<SessionReport> Install(Subscription sub, ProjectMap map, LocalSession? session, Remote remote, Context context, int remoteOnly)
     {
         if (InstallBlocker(sub, session, context.Processes) is { } reason)
             return new SessionReport { Status = SyncStatus.PendingDownload, Message = reason, RemoteOnly = remoteOnly, RemoteHead = remote.Head };
-        WriteToClaude(sub, map, session, remote.Package);
+        WriteToClaude(sub, map, session, await remote.Package());
         context.State.Base[sub.SessionId] = new SyncBase { Head = remote.Head, Hash = remote.Hash, Sig = remote.Sig, SyncedAt = DateTimeOffset.Now };
         return new SessionReport { Status = SyncStatus.Downloaded, RemoteOnly = remoteOnly };
     }
@@ -299,15 +332,15 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     }
 
     /// <summary>Transcripts already agree; only this account's record of the conversation is behind.</summary>
-    private SessionReport RefreshRecord(Subscription sub, ProjectMap map, LocalSession? session, Remote remote, Context context)
+    private async Task<SessionReport> RefreshRecord(Subscription sub, ProjectMap map, LocalSession? session, Remote remote, Context context)
     {
         if (InstallBlocker(sub, session, context.Processes) is { } reason)
             return new SessionReport { Status = SyncStatus.PendingDownload, Message = L.RecordOutdated + reason, RemoteHead = remote.Head };
         // If the cloud version moved to a new transcript (rewind, or continued under another account), the
         // record must point at it: do the full write.
         var sameTranscript = session?.TranscriptPath is not null
-            && remote.Package.CliSessionId.Equals(session.CliId, StringComparison.OrdinalIgnoreCase);
-        WriteToClaude(sub, map, session, remote.Package, recordOnly: sameTranscript);
+            && remote.CliSessionId.Equals(session.CliId, StringComparison.OrdinalIgnoreCase);
+        WriteToClaude(sub, map, session, await remote.Package(), recordOnly: sameTranscript);
         context.State.Base[sub.SessionId] = new SyncBase { Head = remote.Head, Hash = remote.Hash, Sig = remote.Sig, SyncedAt = DateTimeOffset.Now };
         return Of(SyncStatus.Downloaded);
     }
@@ -358,6 +391,8 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
             var folder = Folder("cache");
             if (Directory.Exists(folder))
                 foreach (var old in Directory.GetFiles(folder, sessionId + "-*.zip")) File.Delete(old);
+            foreach (var key in Summaries.Keys.Where(x => Path.GetFileName(x).StartsWith(sessionId + "-", StringComparison.OrdinalIgnoreCase)))
+                Summaries.TryRemove(key, out _);
             Store.Atomic(CachePath(sessionId, head), package);
             CollectBlobs();
         }
@@ -412,11 +447,13 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     }
 
     private static bool BelongsTo(Package package, Subscription sub, JsonNode? cloudSession)
+        => BelongsTo(package.SessionId, package.Prior.Keys.Append(package.CliSessionId), sub, cloudSession);
+
+    private static bool BelongsTo(string desktopSessionId, IEnumerable<string> transcriptIds, Subscription sub, JsonNode? cloudSession)
     {
         var desktopId = P(cloudSession, "desktop_session_id");
-        return (desktopId.Length > 0 && package.SessionId == desktopId)
-            || package.CliSessionId.Equals(sub.CliSessionId, StringComparison.OrdinalIgnoreCase)
-            || package.Prior.ContainsKey(sub.CliSessionId);
+        return (desktopId.Length > 0 && desktopSessionId == desktopId)
+            || transcriptIds.Contains(sub.CliSessionId, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>The cloud head, or null if its package is gone from storage.</summary>
@@ -435,22 +472,28 @@ public sealed class SyncEngine(AppConfig config, ICloudApi cloud, LocalClaude cl
     private async Task<Remote> Fetch(Subscription sub, JsonNode? cloudSession, string head)
     {
         var cached = CachePath(sub.SessionId, head);
-        byte[] blob;
-        if (File.Exists(cached)) blob = File.ReadAllBytes(cached);
-        else
+        if (!File.Exists(cached))
         {
             var versions = await cloud.Versions(sub.SessionId);
             var version = versions.FirstOrDefault(x => P(x, "id") == head) ?? throw new InvalidDataException(L.VersionNotFound);
-            blob = await cloud.Download(head);
+            var blob = await cloud.Download(head);
             if (P(version, "package_hash") is { Length: > 0 } expected && Transcript.Hash(blob) != expected)
                 throw new InvalidDataException(L.DownloadNotVerified);
             Cache(sub.SessionId, head, blob);
+            if (!File.Exists(cached)) throw new IOException(L.VersionNotFound); // cache write failed (logged)
         }
-        var package = await Open(sub.SessionId, blob);
-        if (!BelongsTo(package, sub, cloudSession)) throw new InvalidDataException(L.PackageOtherConversation);
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var transcript in package.Transcripts) ids.UnionWith(Transcript.Parse(transcript).Ids);
-        return new Remote(head, blob, package, ids);
+        if (!Summaries.TryGetValue(cached, out var summary))
+        {
+            var package = await Open(sub.SessionId, File.ReadAllBytes(cached));
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var transcript in package.Transcripts) ids.UnionWith(Transcript.Parse(transcript).Ids);
+            summary = new RemoteSummary(package.SessionId, package.CliSessionId,
+                package.Prior.Keys.Append(package.CliSessionId).ToHashSet(StringComparer.OrdinalIgnoreCase), ids,
+                Transcript.Signature(ids), Transcript.LegacyHash(package.TranscriptBytes, package.SourceCwd), package.Meta);
+            Summaries[cached] = summary;
+        }
+        if (!BelongsTo(summary.SessionId, summary.TranscriptIds, sub, cloudSession)) throw new InvalidDataException(L.PackageOtherConversation);
+        return new Remote(head, cached, summary, () => Open(sub.SessionId, File.ReadAllBytes(cached)));
     }
 
     private void SaveConflict(Subscription sub, ProjectMap map, LocalCopy local, Remote remote, SyncBase baseline)

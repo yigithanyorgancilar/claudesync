@@ -152,9 +152,11 @@ public static class Store
     public static byte[] ReadShared(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var buffer = new MemoryStream(stream.CanSeek ? (int)Math.Min(stream.Length, int.MaxValue) : 0);
-        stream.CopyTo(buffer);
-        return buffer.ToArray();
+        // Read what the file holds now into one array (Claude may append meanwhile; a half line is trimmed later).
+        var bytes = new byte[stream.Length];
+        var read = 0;
+        while (read < bytes.Length && stream.Read(bytes, read, bytes.Length - read) is var n && n > 0) read += n;
+        return read == bytes.Length ? bytes : bytes[..read];
     }
 
     public static AuthTokens LoadTokens() => File.Exists(AuthPath)

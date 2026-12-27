@@ -130,6 +130,39 @@ public sealed class LocalClaude(AppConfig config)
         return (Read(group, transcripts), others);
     }
 
+    /// <summary>The fields read from a Claude Desktop conversation record.</summary>
+    private sealed record Record(string DesktopId, string CliId, string Title, string Cwd, long? Activity, bool Archived, string[] PriorIds);
+
+    // Records are re-read every minute and can be ~1 MB each (Claude stores MCP settings in them): parse a file
+    // again only when its size or write time changes.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, DateTime Write, Record? Record)> Records
+        = new(StringComparer.OrdinalIgnoreCase);
+
+    private static Record? ReadRecord(string metaPath)
+    {
+        var file = new FileInfo(metaPath);
+        var (length, write) = (file.Length, file.LastWriteTimeUtc);
+        if (Records.TryGetValue(metaPath, out var known) && known.Length == length && known.Write == write) return known.Record;
+        using var document = JsonDocument.Parse(Store.ReadShared(metaPath));
+        var root = document.RootElement;
+        string Text(string key) => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null
+            ? (v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.GetRawText()) : "";
+        Record? record = null;
+        var cli = Text("cliSessionId");
+        if (Guid.TryParse(cli, out _))
+        {
+            var priorIds = root.TryGetProperty("priorCliSessionIds", out var prior) && prior.ValueKind == JsonValueKind.Array
+                ? prior.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() ?? "" : "")
+                    .Where(x => Guid.TryParse(x, out _) && !x.Equals(cli, StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                : [];
+            record = new(Text("sessionId"), cli, Text("title"), Text("cwd"),
+                long.TryParse(Text("lastActivityAt"), out var ms) ? ms : null, Text("isArchived") == "true", priorIds);
+        }
+        Records[metaPath] = (length, write, record);
+        return record;
+    }
+
     private static IReadOnlyList<LocalSession> Read(string group, Dictionary<string, string> transcripts)
     {
         var result = new List<LocalSession>();
@@ -137,18 +170,11 @@ public sealed class LocalClaude(AppConfig config)
         {
             try
             {
-                var meta = JsonNode.Parse(Store.ReadShared(metaPath));
-                var cli = P(meta, "cliSessionId");
-                if (meta is null || !Guid.TryParse(cli, out _)) continue;
-                var activity = long.TryParse(P(meta, "lastActivityAt"), out var ms)
-                    ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : new DateTimeOffset(File.GetLastWriteTimeUtc(metaPath));
-                var title = P(meta, "title") is { Length: > 0 } t ? t : L.Untitled;
-                var priorIds = (meta["priorCliSessionIds"] as JsonArray ?? [])
-                    .Select(x => x?.ToString() ?? "").Where(x => Guid.TryParse(x, out _) && !x.Equals(cli, StringComparison.OrdinalIgnoreCase))
-                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                var prior = priorIds.Where(transcripts.ContainsKey).ToDictionary(x => x, x => transcripts[x], StringComparer.OrdinalIgnoreCase);
-                result.Add(new(P(meta, "sessionId"), cli, title, P(meta, "cwd"), metaPath,
-                    transcripts.GetValueOrDefault(cli), activity, P(meta, "isArchived") == "true", priorIds, prior));
+                if (ReadRecord(metaPath) is not { } r) continue;
+                var activity = r.Activity is { } ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : new DateTimeOffset(File.GetLastWriteTimeUtc(metaPath));
+                var prior = r.PriorIds.Where(transcripts.ContainsKey).ToDictionary(x => x, x => transcripts[x], StringComparer.OrdinalIgnoreCase);
+                result.Add(new(r.DesktopId, r.CliId, r.Title.Length > 0 ? r.Title : L.Untitled, r.Cwd, metaPath,
+                    transcripts.GetValueOrDefault(r.CliId), activity, r.Archived, r.PriorIds, prior));
             }
             catch (IOException) { }
             catch (JsonException) { }

@@ -11,14 +11,21 @@
     <RootNamespace>ClaudeSync</RootNamespace>
     <AssemblyName>ClaudeSync</AssemblyName>
     <ApplicationIcon>Assets\ClaudeSync.ico</ApplicationIcon>
-    <Version>2.2.0</Version>
+    <Version>2.2.1</Version>
     <Product>ClaudeSync</Product>
     <Authors>yigithanyorgancilar</Authors>
     <Description>Continue Claude Desktop Code conversations on another computer.</Description>
     <RepositoryUrl>https://github.com/yigithanyorgancilar/claudesync</RepositoryUrl>
     <!-- Fluent (Windows 11) theme is still marked experimental in WPF. -->
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <!-- A tray app: a smaller heap matters more than GC throughput. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Lets the GC compact the large object heap when it gets fragmented (big conversations). -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Remove="tests\**" />

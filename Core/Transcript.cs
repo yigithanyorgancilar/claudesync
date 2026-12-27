@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -60,6 +61,53 @@ public sealed class Transcript
         return new Transcript(keep == bytes.Length ? bytes : bytes[..keep], ids, last);
     }
 
+    /// <summary>
+    /// The entry ids of a transcript file, read line by line so that a large transcript is never held in memory
+    /// whole. Same result as <see cref="Parse"/> with trimPartialTail (a half-written last line has no id).
+    /// </summary>
+    public static HashSet<string> ScanIds(string path)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.SequentialScan);
+        var buffer = ArrayPool<byte>.Shared.Rent(1 << 20);
+        var filled = 0;
+        void Line(ReadOnlySpan<byte> line)
+        {
+            if (line.Length > 0 && line[^1] == (byte)'\r') line = line[..^1];
+            if (line.Trim((byte)' ').Length > 0 && TryRead(line, out var uuid, out _) && uuid is not null) ids.Add(uuid);
+        }
+        try
+        {
+            while (true)
+            {
+                var read = stream.Read(buffer, filled, buffer.Length - filled);
+                if (read == 0) break;
+                filled += read;
+                var start = 0;
+                while (buffer.AsSpan(start, filled - start).IndexOf((byte)'\n') is var nl && nl >= 0)
+                {
+                    Line(buffer.AsSpan(start, nl));
+                    start += nl + 1;
+                }
+                if (start > 0)
+                {
+                    Buffer.BlockCopy(buffer, start, buffer, 0, filled - start);
+                    filled -= start;
+                }
+                else if (filled == buffer.Length) // one line longer than the buffer (screenshots)
+                {
+                    var bigger = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
+                    Buffer.BlockCopy(buffer, 0, bigger, 0, filled);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = bigger;
+                }
+            }
+            if (filled > 0) Line(buffer.AsSpan(0, filled));
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+        return ids;
+    }
+
     private static bool TryRead(ReadOnlySpan<byte> line, out string? uuid, out DateTimeOffset? stamp)
     {
         uuid = null; stamp = null;
@@ -88,7 +136,6 @@ public sealed class Transcript
     // equal the source folder rewritten to a placeholder. This must stay bit-for-bit what version 1 did.
 
     public const string Placeholder = "/claudesync/project";
-    private static readonly Regex LineSplit = new(".*?(?:\\r\\n|\\n|$)", RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly string[] CwdKeys = ["cwd", "originCwd"];
 
     public static string LegacyHash(byte[] transcript, string cwd) => Hash(RewriteLines(transcript, value => value == cwd ? Placeholder : null));
@@ -107,26 +154,35 @@ public sealed class Transcript
         return value;
     }
 
+    /// <summary>Rewrites the cwd/originCwd values of each line. Works on the UTF-8 bytes line by line: lines
+    /// without those keys are copied as they are, so a large transcript is not turned into one huge string.</summary>
     private static byte[] RewriteLines(byte[] data, Func<string, string?> rewrite)
     {
-        var text = Encoding.UTF8.GetString(data);
-        var output = new StringBuilder(text.Length);
-        foreach (Match match in LineSplit.Matches(text))
+        using var output = new MemoryStream(data.Length + 1024);
+        var start = 0;
+        while (start < data.Length)
         {
-            var line = match.Value;
-            if (line.Length == 0) continue;
-            var ending = line.EndsWith("\r\n") ? "\r\n" : line.EndsWith('\n') ? "\n" : "";
-            var core = ending.Length == 0 ? line : line[..^ending.Length];
-            if (core.Length == 0 || !(core.Contains("\"cwd\"") || core.Contains("\"originCwd\""))) { output.Append(core).Append(ending); continue; }
-            var node = JsonNode.Parse(core) ?? throw new InvalidDataException("Invalid transcript line");
-            var changed = false;
-            if (node is JsonObject obj)
-                foreach (var key in CwdKeys)
-                    if (obj[key] is JsonValue value && value.TryGetValue<string>(out var current) && rewrite(current) is { } next)
-                    { obj[key] = next; changed = true; }
-            output.Append(changed ? node.ToJsonString(Store.CompactJson) : core).Append(ending);
+            var rel = data.AsSpan(start).IndexOf((byte)'\n');
+            var end = rel < 0 ? data.Length : start + rel + 1; // line including its ending
+            var line = data.AsSpan(start, end - start);
+            var ending = line.EndsWith("\r\n"u8) ? 2 : line.EndsWith("\n"u8) ? 1 : 0;
+            var core = line[..^ending];
+            byte[]? replaced = null;
+            if (core.Length > 0 && (core.IndexOf("\"cwd\""u8) >= 0 || core.IndexOf("\"originCwd\""u8) >= 0))
+            {
+                var node = JsonNode.Parse(core) ?? throw new InvalidDataException("Invalid transcript line");
+                var changed = false;
+                if (node is JsonObject obj)
+                    foreach (var key in CwdKeys)
+                        if (obj[key] is JsonValue value && value.TryGetValue<string>(out var current) && rewrite(current) is { } next)
+                        { obj[key] = next; changed = true; }
+                if (changed) replaced = Encoding.UTF8.GetBytes(node.ToJsonString(Store.CompactJson));
+            }
+            if (replaced is null) output.Write(line);
+            else { output.Write(replaced); output.Write(line[^ending..]); }
+            start = end;
         }
-        return Encoding.UTF8.GetBytes(output.ToString());
+        return output.ToArray();
     }
 }
 

@@ -143,6 +143,7 @@ public partial class MainWindow : Window
         try
         {
             var reports = await Task.Run(work ?? (() => engine.SyncAll()));
+            ReleaseMemory();
             cloudError = null;
             Notify(reports);
             // Removed from the cloud on another computer: stop syncing it here too.
@@ -158,6 +159,15 @@ public partial class MainWindow : Window
         lastCheck = DateTimeOffset.Now;
         SetSyncing(false);
         Render();
+    }
+
+    /// <summary>Uploading or writing a large conversation allocates arrays of hundreds of MB. They live in the large
+    /// object heap, which the GC does not compact by default, so without this the process keeps growing.</summary>
+    private static void ReleaseMemory()
+    {
+        if (GC.GetGCMemoryInfo().HeapSizeBytes < 256L * 1024 * 1024) return;
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
     }
 
     private void HandleCloudError(Exception ex)
